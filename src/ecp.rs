@@ -2,6 +2,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -88,7 +89,9 @@ pub enum LoopExit {
 
 /// Supervises the ECP-2 WebSocket lifecycle and reconnect loop:
 /// 1. Polls TCP `<roku_ip>:<ecp_port>` until reachable.
-/// 2. Calls `start_session()` before opening ECP-2 so UDP listeners are ready.
+/// 2. Calls `start_session(reconnect_trigger)` before opening ECP-2 so UDP listeners are ready.
+///    The audio session may set `reconnect_trigger` to `true` if RTP stalls while the WebSocket
+///    remains open, forcing a clean teardown and re-negotiation of `set-audio-output`.
 /// 3. Connects ECP-2, authenticates, requests datagram audio, and runs until disconnect.
 /// 4. Drops the session guard immediately on disconnect (tearing down PipeWire so DAC idles).
 /// 5. Unless `no_reconnect` is true, polls every `poll_interval` and reconnects cleanly.
@@ -98,7 +101,7 @@ pub fn run_reconnect_loop<G, F>(
     mut start_session: F,
 ) -> LoopExit
 where
-    F: FnMut() -> io::Result<G>,
+    F: FnMut(Arc<AtomicBool>) -> io::Result<G>,
 {
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -125,7 +128,8 @@ where
             continue;
         }
 
-        let session_guard = match start_session() {
+        let reconnect_trigger = Arc::new(AtomicBool::new(false));
+        let session_guard = match start_session(Arc::clone(&reconnect_trigger)) {
             Ok(g) => g,
             Err(e) => {
                 warn!("Failed to start audio session: {e}");
@@ -140,15 +144,17 @@ where
             cfg.rtp_port,
             shutdown,
         ) {
-            Ok(mut conn) => match conn.run_until_disconnect(shutdown) {
-                Ok(()) => {
-                    clean_remote_close = true;
+            Ok(mut conn) => {
+                match conn.run_until_disconnect_or_reconnect(shutdown, &reconnect_trigger) {
+                    Ok(()) => {
+                        clean_remote_close = true;
+                    }
+                    Err(EcpError::Shutdown) => {}
+                    Err(e) => {
+                        warn!("ECP-2 session ended: {e}");
+                    }
                 }
-                Err(EcpError::Shutdown) => {}
-                Err(e) => {
-                    warn!("ECP-2 session ended: {e}");
-                }
-            },
+            }
             Err(EcpError::Shutdown) => {}
             Err(e) => {
                 warn!("ECP-2 connection/handshake failed: {e}");
@@ -170,13 +176,21 @@ where
             };
         }
 
-        info!(
-            "Session disconnected; polling {}:{} every {}s to reconnect...",
-            cfg.roku_ip,
-            cfg.ecp_port,
-            cfg.poll_interval.as_secs()
-        );
-        if !sleep_interruptible(cfg.poll_interval, shutdown) {
+        // If the audio session requested a reconnect due to an RTP stall while the TV is still
+        // reachable, reconnect promptly instead of waiting the full offline poll interval.
+        let wait_duration = if reconnect_trigger.load(Ordering::Relaxed) {
+            Duration::from_millis(250).min(cfg.poll_interval)
+        } else {
+            info!(
+                "Session disconnected; polling {}:{} every {}s to reconnect...",
+                cfg.roku_ip,
+                cfg.ecp_port,
+                cfg.poll_interval.as_secs()
+            );
+            cfg.poll_interval
+        };
+
+        if !sleep_interruptible(wait_duration, shutdown) {
             return LoopExit::Clean;
         }
     }
@@ -303,6 +317,17 @@ impl EcpConnection {
 
     /// Run the WebSocket control read/keepalive loop until disconnect, error, or shutdown.
     pub fn run_until_disconnect(&mut self, shutdown: &AtomicBool) -> Result<(), EcpError> {
+        let never_reconnect = AtomicBool::new(false);
+        self.run_until_disconnect_or_reconnect(shutdown, &never_reconnect)
+    }
+
+    /// Run the WebSocket control read/keepalive loop until disconnect, error, shutdown,
+    /// or `reconnect` is signaled by the audio session (e.g. prolonged RTP stall).
+    pub fn run_until_disconnect_or_reconnect(
+        &mut self,
+        shutdown: &AtomicBool,
+        reconnect: &AtomicBool,
+    ) -> Result<(), EcpError> {
         let mut last_activity = Instant::now();
         let mut last_ping = Instant::now();
 
@@ -310,6 +335,13 @@ impl EcpConnection {
             if shutdown.load(Ordering::Relaxed) {
                 self.close_best_effort();
                 return Err(EcpError::Shutdown);
+            }
+
+            if reconnect.load(Ordering::Relaxed) {
+                self.close_best_effort();
+                return Err(EcpError::Protocol(
+                    "RTP stream stalled while ECP-2 stayed open; reconnecting".into(),
+                ));
             }
 
             if last_activity.elapsed() > PONG_TIMEOUT {

@@ -135,7 +135,7 @@ fn main() -> ExitCode {
         no_reconnect: cli.no_reconnect,
     };
 
-    let exit = run_reconnect_loop(&reconnect_cfg, &shutdown, || {
+    let exit = run_reconnect_loop(&reconnect_cfg, &shutdown, |reconnect_requested| {
         let stop = Arc::new(AtomicBool::new(false));
         let session_cfg = SessionConfig::new(
             roku_ip,
@@ -149,9 +149,12 @@ fn main() -> ExitCode {
         let handle = thread::Builder::new()
             .name("roku-audio-rtp".into())
             .spawn(move || {
-                if let Err(e) =
-                    run_audio_session(session_cfg, stop_for_thread, shutdown_for_thread)
-                {
+                if let Err(e) = run_audio_session(
+                    session_cfg,
+                    stop_for_thread,
+                    shutdown_for_thread,
+                    reconnect_requested,
+                ) {
                     error!("Audio session error: {e}");
                 }
             })

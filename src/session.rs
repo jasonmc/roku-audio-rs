@@ -18,6 +18,7 @@ use crate::rtp::{
 
 const UDP_POLL_TIMEOUT: Duration = Duration::from_millis(5);
 const DEFAULT_RTP_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_RTP_STALL_RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_HANDSHAKE_START_DELAY: Duration = Duration::from_secs(1);
 const DEBUG_STATS_INTERVAL: Duration = Duration::from_secs(2);
 const BYE_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -32,6 +33,9 @@ pub struct SessionConfig {
     pub target_object: Option<String>,
     pub debug_stats: bool,
     pub rtp_idle_timeout: Duration,
+    /// If RTP remains silent for this long after tearing down PipeWire while the ECP-2 WebSocket
+    /// stays open, request an ECP-2 reconnect to re-negotiate `set-audio-output`.
+    pub rtp_stall_reconnect_timeout: Option<Duration>,
     pub handshake_start_delay: Duration,
 }
 
@@ -53,6 +57,7 @@ impl SessionConfig {
             target_object,
             debug_stats,
             rtp_idle_timeout: DEFAULT_RTP_IDLE_TIMEOUT,
+            rtp_stall_reconnect_timeout: Some(DEFAULT_RTP_STALL_RECONNECT_TIMEOUT),
             handshake_start_delay: DEFAULT_HANDSHAKE_START_DELAY,
         }
     }
@@ -76,11 +81,13 @@ pub fn run_audio_session(
     cfg: SessionConfig,
     session_stop: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    reconnect_requested: Arc<AtomicBool>,
 ) -> io::Result<()> {
     run_audio_session_with_output(
         cfg,
         session_stop,
         shutdown,
+        reconnect_requested,
         |cons, target_frames, target_object, metrics| {
             PipeWireOutput::start(cons, target_frames, target_object, metrics)
         },
@@ -93,6 +100,7 @@ pub fn run_audio_session_with_output<O, F>(
     cfg: SessionConfig,
     session_stop: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    reconnect_requested: Arc<AtomicBool>,
     mut start_output: F,
 ) -> io::Result<()>
 where
@@ -126,6 +134,7 @@ where
     let mut priming: Option<PrimingBuffer> = None;
     let mut active: Option<ActiveStream<O>> = None;
     let mut last_rtp_at: Option<Instant> = None;
+    let mut stalled_since: Option<Instant> = None;
     let mut last_stats_at = Instant::now();
     let mut current_ssrc: Option<u32> = None;
 
@@ -152,7 +161,8 @@ where
                             current_ssrc = Some(pkt.ssrc);
                         }
                         last_rtp_at = Some(now);
-                        handshake.on_rtp(pkt.ssrc, now);
+                        stalled_since = None;
+                        handshake.on_rtp(pkt.ssrc, pkt.sequence_number, pkt.timestamp, now);
                         jitter.push(pkt.sequence_number, pkt.payload.to_vec(), now);
                     } else {
                         debug!(
@@ -194,11 +204,13 @@ where
         }
 
         // 4. Tear down audio output if RTP has gone idle so the DAC suspends.
+        //    If RTP stays silent for `rtp_stall_reconnect_timeout` while the ECP-2 WebSocket
+        //    remains open, request a reconnect to re-negotiate `set-audio-output`.
         if let Some(last) = last_rtp_at {
             if now.duration_since(last) >= cfg.rtp_idle_timeout {
                 if active.is_some() || priming.is_some() {
                     info!(
-                        "No RTP packets for {}ms; tearing down audio output so DAC can idle",
+                        "No RTP packets for {}ms while ECP-2 is open; tearing down audio output so DAC can idle",
                         cfg.rtp_idle_timeout.as_millis()
                     );
                     active = None;
@@ -208,9 +220,22 @@ where
                 handshake.reset();
                 current_ssrc = None;
                 last_rtp_at = None;
+                stalled_since = Some(now);
                 continue;
             }
         } else {
+            if let (Some(since), Some(stall_timeout)) =
+                (stalled_since, cfg.rtp_stall_reconnect_timeout)
+            {
+                if now.duration_since(since) >= stall_timeout {
+                    warn!(
+                        "RTP remained silent for {}ms after idle teardown while ECP-2 stayed open; requesting ECP-2 reconnect",
+                        stall_timeout.as_millis()
+                    );
+                    reconnect_requested.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
             continue;
         }
 

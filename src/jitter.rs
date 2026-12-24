@@ -109,6 +109,27 @@ impl JitterBuffer {
         self.last_emit_at = None;
     }
 
+    /// Discard the oldest buffered packets when a network burst delivers far more audio than
+    /// the target jitter depth, keeping at most `keep_packets` of the freshest packets and
+    /// advancing `next_ext_seq` to the new head. Returns the number of stale packets dropped.
+    pub fn trim_to_latest(&mut self, keep_packets: usize) -> usize {
+        let keep = keep_packets.max(1);
+        if self.packets.len() <= keep {
+            return 0;
+        }
+        let drop_count = self.packets.len() - keep;
+        for _ in 0..drop_count {
+            if let Some((&oldest, _)) = self.packets.iter().next() {
+                self.packets.remove(&oldest);
+            }
+        }
+        if let Some((&new_head, _)) = self.packets.iter().next() {
+            self.next_ext_seq = Some(new_head);
+        }
+        self.gap_since = None;
+        drop_count
+    }
+
     /// Insert an incoming RTP Opus packet with sequence number `seq`.
     pub fn push(&mut self, seq: u16, payload: Vec<u8>, now: Instant) {
         self.stats.received += 1;
@@ -479,5 +500,32 @@ mod tests {
             Some(PopAction::Plc { missing_seq: 52 })
         );
         assert_eq!(jb.stats().plc, 2);
+    }
+
+    #[test]
+    fn trim_to_latest_discards_stale_burst_and_keeps_freshest_packets() {
+        let t0 = Instant::now();
+        let mut jb = JitterBuffer::new(60);
+
+        // Simulate a 40-packet Wi-Fi burst arriving all at once.
+        for seq in 100..140u16 {
+            jb.push(seq, vec![seq as u8], t0);
+        }
+
+        let dropped = jb.trim_to_latest(6);
+        assert!(dropped > 0);
+        assert_eq!(jb.buffered_packets(), 6);
+
+        // Only the newest 6 packets (134..140) should pop in order.
+        for expected in 134..140u16 {
+            assert_eq!(
+                jb.pop(t0, false),
+                Some(PopAction::Packet {
+                    seq: expected,
+                    payload: vec![expected as u8],
+                })
+            );
+        }
+        assert_eq!(jb.pop(t0, false), None);
     }
 }

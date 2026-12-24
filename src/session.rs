@@ -132,7 +132,9 @@ where
         ((cfg.jitter_ms as usize) * (SAMPLE_RATE as usize) / 1000).max(DEFAULT_FRAME_SAMPLES);
     let ring_capacity_frames = (target_frames * 4).max(SAMPLE_RATE as usize);
     let ring_capacity_samples = ring_capacity_frames * CHANNELS;
-    let max_ring_frames = target_frames + (SAMPLE_RATE as usize / 4); // target + 250ms ceiling
+    // Cap ring buffer latency at target + 80ms so post-stall bursts never leave audio
+    // hundreds of milliseconds behind video waiting minutes for ±500ppm rate-match to drain.
+    let max_ring_frames = target_frames + ((SAMPLE_RATE as usize) * 80 / 1000);
 
     let mut priming: Option<PrimingBuffer> = None;
     let mut active: Option<ActiveStream<O>> = None;
@@ -260,7 +262,29 @@ where
             });
         }
 
-        // 6. Drain jitter buffer -> Opus decode (normal / FEC / PLC) -> SPSC ringbuf.
+        // 6. If a Wi-Fi stall burst dumped a large backlog into the jitter buffer, trim the
+        //    oldest stale packets BEFORE decoding so we snap back to fresh live audio at
+        //    target_frames instead of filling the ring buffer to ceiling with stale audio.
+        let occupied_frames_now = match (&active, &priming) {
+            (Some(a), _) => a.prod.occupied_len() / CHANNELS,
+            (None, Some(p)) => p.prod.occupied_len() / CHANNELS,
+            (None, None) => 0,
+        };
+        let queued_frames_est = jitter.buffered_packets().saturating_mul(frame_samples);
+        let burst_high_water = target_frames + frame_samples.saturating_mul(4);
+        if jitter.buffered_packets() > 1 && occupied_frames_now + queued_frames_est > burst_high_water {
+            let room_frames = target_frames.saturating_sub(occupied_frames_now);
+            let keep_packets = (room_frames / frame_samples.max(1)).max(1);
+            let trimmed = jitter.trim_to_latest(keep_packets);
+            if trimmed > 0 {
+                debug!(
+                    "Trimmed {trimmed} stale burst packet(s) to recover live sync (ring={:.1}ms, keeping {keep_packets} pkts)",
+                    occupied_frames_now as f64 * 1000.0 / SAMPLE_RATE as f64
+                );
+            }
+        }
+
+        // Drain jitter buffer -> Opus decode (normal / FEC / PLC) -> SPSC ringbuf.
         // Only force empty-buffer PLC when < 1 frame remains in the ring buffer (right before
         // PipeWire would underrun), so Wi-Fi jitter bursts don't prematurely advance next_seq.
         let force_conceal = match &active {

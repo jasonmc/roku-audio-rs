@@ -1,0 +1,22 @@
+[package]
+name = "roku-audio"
+version = "0.1.0"
+edition = "2021"
+description = "Low-latency Roku Private Listening daemon streaming directly into PipeWire"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+pipewire = { version = "0.10", features = ["v0_3_50"] }
+ringbuf = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+signal-hook = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tungstenite = "0.30"
+
+[build-dependencies]
+pkg-config = "0.3"

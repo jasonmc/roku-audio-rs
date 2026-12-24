@@ -1,0 +1,301 @@
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tracing::{debug, info, warn};
+use tungstenite::handshake::client::generate_key;
+use tungstenite::http::Request;
+use tungstenite::{Message, WebSocket};
+
+use crate::auth::compute_auth_response;
+
+pub const ECP_PORT: u16 = 8060;
+const OPUS_PAYLOAD_TYPE: u8 = 97;
+const OPUS_FRAME_SAMPLES: u32 = 960;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_POLL_TIMEOUT: Duration = Duration::from_millis(500);
+const PING_INTERVAL: Duration = Duration::from_secs(15);
+const PONG_TIMEOUT: Duration = Duration::from_secs(35);
+
+#[derive(Debug)]
+pub enum EcpError {
+    Io(io::Error),
+    WebSocket(Box<tungstenite::Error>),
+    Protocol(String),
+    Shutdown,
+}
+
+impl fmt::Display for EcpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::WebSocket(e) => write!(f, "WebSocket error: {e}"),
+            Self::Protocol(msg) => write!(f, "ECP-2 protocol error: {msg}"),
+            Self::Shutdown => write!(f, "shutdown requested"),
+        }
+    }
+}
+
+impl std::error::Error for EcpError {}
+
+impl From<io::Error> for EcpError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<tungstenite::Error> for EcpError {
+    fn from(e: tungstenite::Error) -> Self {
+        Self::WebSocket(Box::new(e))
+    }
+}
+
+/// Probe whether `<roku_ip>:8060` accepts TCP connections (used in reconnect loop).
+pub fn probe_tcp(roku_ip: IpAddr, timeout: Duration) -> bool {
+    let addr = SocketAddr::new(roku_ip, ECP_PORT);
+    TcpStream::connect_timeout(&addr, timeout).is_ok()
+}
+
+pub struct EcpConnection {
+    ws: WebSocket<TcpStream>,
+    local_ip: IpAddr,
+}
+
+impl EcpConnection {
+    /// Connect directly to `ws://<roku_ip>:8060/ecp-session` (bypassing any HTTP proxy),
+    /// complete ECP-2 challenge/response authentication, and request datagram Opus audio output.
+    pub fn connect_and_start_audio(
+        roku_ip: IpAddr,
+        rtp_port: u16,
+        shutdown: &AtomicBool,
+    ) -> Result<Self, EcpError> {
+        let addr = SocketAddr::new(roku_ip, ECP_PORT);
+        info!("Connecting to Roku ECP-2 at ws://{addr}/ecp-session");
+
+        let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+        let local_ip = tcp.local_addr()?.ip();
+        tcp.set_nodelay(true)?;
+        tcp.set_read_timeout(Some(READ_POLL_TIMEOUT))?;
+        tcp.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+
+        let host_header = format!("{roku_ip}:{ECP_PORT}");
+        let uri = format!("ws://{host_header}/ecp-session");
+        let request = Request::builder()
+            .method("GET")
+            .uri(&uri)
+            .header("Host", &host_header)
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Origin", "Android")
+            .header("Sec-WebSocket-Protocol", "ecp-2")
+            .body(())
+            .map_err(|e| EcpError::Protocol(format!("failed to build upgrade request: {e}")))?;
+
+        let (mut ws, response) = tungstenite::client(request, tcp).map_err(|e| match e {
+            tungstenite::HandshakeError::Failure(err) => EcpError::from(err),
+            tungstenite::HandshakeError::Interrupted(_) => {
+                EcpError::Protocol("WebSocket handshake interrupted".into())
+            }
+        })?;
+        debug!(
+            "ECP-2 WebSocket connected (HTTP {}, local_ip={local_ip})",
+            response.status()
+        );
+
+        let mut request_id: u64 = 0;
+
+        // 1. Wait for challenge notification with "param-challenge".
+        let challenge = wait_for_challenge(&mut ws, HANDSHAKE_TIMEOUT, shutdown)?;
+        debug!("Received ECP-2 auth challenge");
+
+        // 2. Send authenticate request.
+        request_id += 1;
+        let auth_response = compute_auth_response(&challenge);
+        let auth_msg = json!({
+            "request": "authenticate",
+            "param-response": auth_response,
+            "param-client-friendly-name": "Wireless Speaker",
+            "param-has-microphone": "false",
+            "param-microphone-sample-rates": "1600",
+            "request-id": request_id.to_string(),
+        });
+        debug!("Sending authenticate request (id={request_id})");
+        ws.send(Message::Text(auth_msg.to_string().into()))?;
+
+        // 3. Wait for authenticate 200 response.
+        wait_for_response(&mut ws, "authenticate", HANDSHAKE_TIMEOUT, shutdown)?;
+        info!("ECP-2 authentication succeeded");
+
+        // 4. Send set-audio-output request.
+        request_id += 1;
+        let devname = format!("{local_ip}:{rtp_port}:{OPUS_PAYLOAD_TYPE}:{OPUS_FRAME_SAMPLES}");
+        let audio_msg = json!({
+            "request": "set-audio-output",
+            "param-audio-output": "datagram",
+            "param-devname": devname,
+            "request-id": request_id.to_string(),
+        });
+        info!("Requesting Roku audio output -> {devname}");
+        ws.send(Message::Text(audio_msg.to_string().into()))?;
+
+        // Wait for set-audio-output response.
+        wait_for_response(&mut ws, "set-audio-output", HANDSHAKE_TIMEOUT, shutdown)?;
+        info!("Roku accepted datagram audio output");
+
+        Ok(Self { ws, local_ip })
+    }
+
+    pub fn local_ip(&self) -> IpAddr {
+        self.local_ip
+    }
+
+    /// Run the WebSocket control read/keepalive loop until disconnect, error, or shutdown.
+    pub fn run_until_disconnect(&mut self, shutdown: &AtomicBool) -> Result<(), EcpError> {
+        let mut last_activity = Instant::now();
+        let mut last_ping = Instant::now();
+
+        loop {
+            if shutdown.load(Ordering::Relaxed) {
+                self.close_best_effort();
+                return Err(EcpError::Shutdown);
+            }
+
+            if last_activity.elapsed() > PONG_TIMEOUT {
+                return Err(EcpError::Protocol(
+                    "ECP-2 keepalive timeout (no response from Roku)".into(),
+                ));
+            }
+
+            if last_ping.elapsed() >= PING_INTERVAL {
+                self.ws.send(Message::Ping(Vec::new().into()))?;
+                last_ping = Instant::now();
+            }
+
+            match self.ws.read() {
+                Ok(Message::Text(txt)) => {
+                    last_activity = Instant::now();
+                    debug!("ECP-2 msg: {txt}");
+                }
+                Ok(Message::Binary(bin)) => {
+                    last_activity = Instant::now();
+                    debug!("ECP-2 binary msg ({} bytes)", bin.len());
+                }
+                Ok(Message::Ping(payload)) => {
+                    last_activity = Instant::now();
+                    self.ws.send(Message::Pong(payload))?;
+                }
+                Ok(Message::Pong(_)) => {
+                    last_activity = Instant::now();
+                }
+                Ok(Message::Close(frame)) => {
+                    info!("ECP-2 WebSocket closed by Roku: {frame:?}");
+                    return Ok(());
+                }
+                Ok(Message::Frame(_)) => {
+                    last_activity = Instant::now();
+                }
+                Err(tungstenite::Error::Io(ref e))
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(EcpError::from(e)),
+            }
+        }
+    }
+
+    pub fn close_best_effort(&mut self) {
+        let _ = self
+            .ws
+            .get_ref()
+            .set_write_timeout(Some(Duration::from_millis(250)));
+        let _ = self.ws.close(None);
+    }
+}
+
+fn read_next_json(
+    ws: &mut WebSocket<TcpStream>,
+    deadline: Instant,
+    shutdown: &AtomicBool,
+) -> Result<Value, EcpError> {
+    while Instant::now() < deadline {
+        if shutdown.load(Ordering::Relaxed) {
+            return Err(EcpError::Shutdown);
+        }
+
+        match ws.read() {
+            Ok(Message::Text(txt)) => {
+                debug!("ECP-2 handshake msg: {txt}");
+                let val: Value = serde_json::from_str(&txt)
+                    .map_err(|e| EcpError::Protocol(format!("invalid JSON '{txt}': {e}")))?;
+                return Ok(val);
+            }
+            Ok(Message::Ping(payload)) => {
+                ws.send(Message::Pong(payload))?;
+            }
+            Ok(Message::Pong(_)) | Ok(Message::Binary(_)) | Ok(Message::Frame(_)) => continue,
+            Ok(Message::Close(frame)) => {
+                return Err(EcpError::Protocol(format!(
+                    "WebSocket closed during handshake: {frame:?}"
+                )));
+            }
+            Err(tungstenite::Error::Io(ref e))
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(EcpError::from(e)),
+        }
+    }
+
+    Err(EcpError::Protocol("timed out waiting for ECP-2 message".into()))
+}
+
+fn wait_for_challenge(
+    ws: &mut WebSocket<TcpStream>,
+    timeout: Duration,
+    shutdown: &AtomicBool,
+) -> Result<String, EcpError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let val = read_next_json(ws, deadline, shutdown)?;
+        if let Some(challenge) = val.get("param-challenge").and_then(Value::as_str) {
+            return Ok(challenge.to_string());
+        }
+    }
+}
+
+fn wait_for_response(
+    ws: &mut WebSocket<TcpStream>,
+    expected_response: &str,
+    timeout: Duration,
+    shutdown: &AtomicBool,
+) -> Result<(), EcpError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let val = read_next_json(ws, deadline, shutdown)?;
+        let resp = val.get("response").and_then(Value::as_str);
+        if resp == Some(expected_response) {
+            let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+            if status == "200" {
+                return Ok(());
+            }
+            let status_msg = val
+                .get("status-msg")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            warn!("ECP-2 '{expected_response}' failed with status={status} ({status_msg})");
+            return Err(EcpError::Protocol(format!(
+                "'{expected_response}' rejected: status={status} ({status_msg})"
+            )));
+        }
+    }
+}

@@ -1,0 +1,306 @@
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ringbuf::traits::{Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
+use tracing::{debug, error, info, warn};
+
+use crate::jitter::{JitterBuffer, PopAction};
+use crate::opus::{OpusDecoder, CHANNELS, FRAME_PCM_LEN, FRAME_SAMPLES, SAMPLE_RATE};
+use crate::pipewire_out::{AudioMetrics, PipeWireOutput};
+use crate::rtp::{
+    encode_bye, parse_rtp_packet, RtcpHandshake, OPUS_PAYLOAD_TYPE, ROKU_RTCP_PORT, RTCP_RECV_PORT,
+    RTP_PORT,
+};
+
+const UDP_POLL_TIMEOUT: Duration = Duration::from_millis(5);
+const RTP_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEBUG_STATS_INTERVAL: Duration = Duration::from_secs(2);
+const BYE_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+
+pub struct SessionConfig {
+    pub roku_ip: IpAddr,
+    pub sync_delay_ms: u32,
+    pub jitter_ms: u32,
+    pub target_object: Option<String>,
+    pub debug_stats: bool,
+}
+
+struct PrimingBuffer {
+    prod: HeapProd<f32>,
+    cons: HeapCons<f32>,
+    metrics: Arc<AudioMetrics>,
+}
+
+struct ActiveStream {
+    prod: HeapProd<f32>,
+    _pw: PipeWireOutput,
+    metrics: Arc<AudioMetrics>,
+}
+
+/// Runs the UDP RTP/RTCP receiver, RTCP handshake, jitter buffer, Opus decoder,
+/// and on-demand PipeWire playback stream until `session_stop` or `shutdown` is set.
+pub fn run_audio_session(
+    cfg: SessionConfig,
+    session_stop: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let rtp_sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, RTP_PORT))?;
+    rtp_sock.set_read_timeout(Some(UDP_POLL_TIMEOUT))?;
+    rtp_sock.set_write_timeout(Some(BYE_WRITE_TIMEOUT))?;
+
+    let rtcp_sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, RTCP_RECV_PORT))?;
+    rtcp_sock.set_nonblocking(true)?;
+
+    let roku_rtcp_dest = SocketAddr::new(cfg.roku_ip, ROKU_RTCP_PORT);
+    info!(
+        "Listening for RTP on 0.0.0.0:{RTP_PORT}, RTCP on 0.0.0.0:{RTCP_RECV_PORT} (sending RTCP from :{RTP_PORT} -> {roku_rtcp_dest})"
+    );
+
+    let mut decoder = OpusDecoder::new(SAMPLE_RATE, CHANNELS)
+        .map_err(|e| io::Error::other(format!("failed to initialize libopus decoder: {e}")))?;
+    let mut jitter = JitterBuffer::new(cfg.jitter_ms);
+    let mut handshake = RtcpHandshake::new(cfg.sync_delay_ms);
+
+    let target_frames = ((cfg.jitter_ms as usize) * (SAMPLE_RATE as usize) / 1000).max(FRAME_SAMPLES);
+    let ring_capacity_frames = (target_frames * 4).max(SAMPLE_RATE as usize);
+    let ring_capacity_samples = ring_capacity_frames * CHANNELS;
+    let max_ring_frames = target_frames + (SAMPLE_RATE as usize / 4); // target + 250ms ceiling
+
+    let mut priming: Option<PrimingBuffer> = None;
+    let mut active: Option<ActiveStream> = None;
+    let mut last_rtp_at: Option<Instant> = None;
+    let mut last_stats_at = Instant::now();
+    let mut current_ssrc: Option<u32> = None;
+
+    let mut rtp_buf = [0u8; 2048];
+    let mut rtcp_buf = [0u8; 2048];
+    let mut pcm_buf = [0.0_f32; FRAME_PCM_LEN * 2];
+
+    while !session_stop.load(Ordering::Relaxed) && !shutdown.load(Ordering::Relaxed) {
+        // 1. Receive RTP packet on port 6970 (blocks up to 5ms).
+        match rtp_sock.recv_from(&mut rtp_buf) {
+            Ok((n, src)) => {
+                let now = Instant::now();
+                if let Some(pkt) = parse_rtp_packet(&rtp_buf[..n]) {
+                    if pkt.payload_type == OPUS_PAYLOAD_TYPE && !pkt.payload.is_empty() {
+                        if current_ssrc != Some(pkt.ssrc) {
+                            if current_ssrc.is_some() {
+                                info!(
+                                    "RTP SSRC changed (0x{:08x} -> 0x{:08x}); resetting jitter buffer",
+                                    current_ssrc.unwrap_or(0),
+                                    pkt.ssrc
+                                );
+                                jitter.reset();
+                            }
+                            current_ssrc = Some(pkt.ssrc);
+                        }
+                        last_rtp_at = Some(now);
+                        handshake.on_rtp(pkt.ssrc, now);
+                        jitter.push(pkt.sequence_number, pkt.payload.to_vec(), now);
+                    } else {
+                        debug!(
+                            "Ignoring RTP packet from {src} with PT={} len={}",
+                            pkt.payload_type,
+                            pkt.payload.len()
+                        );
+                    }
+                }
+            }
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {}
+            Err(e) => {
+                warn!("RTP recv error: {e}");
+            }
+        }
+
+        let now = Instant::now();
+
+        // 2. Drain any incoming RTCP packets on port 6971.
+        loop {
+            match rtcp_sock.recv_from(&mut rtcp_buf) {
+                Ok((n, _src)) => {
+                    if let Some(reply) = handshake.on_rtcp(&rtcp_buf[..n], now) {
+                        send_rtcp(&rtp_sock, roku_rtcp_dest, &reply);
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    warn!("RTCP recv error: {e}");
+                    break;
+                }
+            }
+        }
+
+        // 3. Advance RTCP handshake / periodic RR timer (sent from port 6970 -> <roku_ip>:5150).
+        if let Some(pkt) = handshake.poll(now) {
+            send_rtcp(&rtp_sock, roku_rtcp_dest, &pkt);
+        }
+
+        // 4. Tear down PipeWire stream if RTP has gone idle so the DAC suspends.
+        if let Some(last) = last_rtp_at {
+            if now.duration_since(last) >= RTP_IDLE_TIMEOUT {
+                if active.is_some() || priming.is_some() {
+                    info!(
+                        "No RTP packets for {}s; tearing down PipeWire stream so DAC can idle",
+                        RTP_IDLE_TIMEOUT.as_secs()
+                    );
+                    active = None;
+                    priming = None;
+                }
+                jitter.reset();
+                handshake.reset();
+                current_ssrc = None;
+                last_rtp_at = None;
+                continue;
+            }
+        } else {
+            continue;
+        }
+
+        // 5. Ensure a ring buffer exists once RTP is flowing.
+        if active.is_none() && priming.is_none() {
+            let rb = HeapRb::<f32>::new(ring_capacity_samples);
+            let (prod, cons) = rb.split();
+            priming = Some(PrimingBuffer {
+                prod,
+                cons,
+                metrics: Arc::new(AudioMetrics::new()),
+            });
+        }
+
+        // 6. Drain jitter buffer -> Opus decode (normal / FEC / PLC) -> SPSC ringbuf.
+        let force_conceal = match &active {
+            Some(a) => (a.prod.occupied_len() / CHANNELS) < FRAME_SAMPLES * 2,
+            None => false,
+        };
+
+        while let Some(action) = jitter.pop(now, force_conceal) {
+            let decoded_frames = match action {
+                PopAction::Packet { payload, .. } => decoder.decode_packet(&payload, &mut pcm_buf),
+                PopAction::Fec { next_payload, .. } => {
+                    decoder.decode_fec(&next_payload, FRAME_SAMPLES, &mut pcm_buf)
+                }
+                PopAction::Plc { .. } => decoder.decode_plc(FRAME_SAMPLES, &mut pcm_buf),
+            };
+
+            match decoded_frames {
+                Ok(n_frames) => {
+                    let samples = &pcm_buf[..n_frames * CHANNELS];
+                    let prod = match (&mut active, &mut priming) {
+                        (Some(a), _) => &mut a.prod,
+                        (None, Some(p)) => &mut p.prod,
+                        (None, None) => break,
+                    };
+
+                    let occupied_frames = prod.occupied_len() / CHANNELS;
+                    if occupied_frames + n_frames <= max_ring_frames {
+                        let pushed = prod.push_slice(samples);
+                        if pushed < samples.len() {
+                            warn!(
+                                "SPSC ring buffer overflow: dropped {} samples",
+                                samples.len() - pushed
+                            );
+                        }
+                    } else {
+                        debug!("Ring buffer above ceiling ({occupied_frames} frames); dropping excess frame");
+                    }
+                }
+                Err(e) => {
+                    warn!("Opus decode error: {e}");
+                }
+            }
+        }
+
+        // 7. Once primed to jitter_ms midpoint, connect the PipeWire stream!
+        if active.is_none() {
+            let ready = priming
+                .as_ref()
+                .map(|p| (p.prod.occupied_len() / CHANNELS) >= target_frames)
+                .unwrap_or(false);
+            if ready {
+                let p = priming.take().unwrap();
+                match PipeWireOutput::start(
+                    p.cons,
+                    target_frames,
+                    cfg.target_object.clone(),
+                    Arc::clone(&p.metrics),
+                ) {
+                    Ok(pw) => {
+                        active = Some(ActiveStream {
+                            prod: p.prod,
+                            _pw: pw,
+                            metrics: p.metrics,
+                        });
+                    }
+                    Err(e) => {
+                        error!("Failed to start PipeWire stream: {e}");
+                        // Reset priming and retry shortly while RTP continues.
+                        jitter.reset();
+                    }
+                }
+            }
+        }
+
+        // 8. Periodic --debug telemetry logging.
+        if cfg.debug_stats && last_stats_at.elapsed() >= DEBUG_STATS_INTERVAL {
+            last_stats_at = now;
+            let jst = jitter.stats();
+            let pkt_depth_ms = (jitter.buffered_packets() * 20) as f64;
+            if let Some(ref a) = active {
+                let ring_ms = a.metrics.ringbuf_frames() as f64 * 1000.0 / SAMPLE_RATE as f64;
+                debug!(
+                    "stats: depth={:.1}ms (ring={:.1}ms + jb={:.0}ms) rx={} reordered={} lost={} fec={} plc={} underruns={} rate={:+.1}ppm",
+                    ring_ms + pkt_depth_ms,
+                    ring_ms,
+                    pkt_depth_ms,
+                    jst.received,
+                    jst.reordered,
+                    jst.lost,
+                    jst.fec,
+                    jst.plc,
+                    a.metrics.underruns(),
+                    a.metrics.rate_ppm(),
+                );
+            } else if let Some(ref p) = priming {
+                let ring_ms = (p.prod.occupied_len() / CHANNELS) as f64 * 1000.0 / SAMPLE_RATE as f64;
+                debug!(
+                    "stats (priming): depth={:.1}ms rx={} lost={} fec={} plc={}",
+                    ring_ms + pkt_depth_ms,
+                    jst.received,
+                    jst.lost,
+                    jst.fec,
+                    jst.plc,
+                );
+            }
+        }
+    }
+
+    // Tear down PipeWire stream first so DAC idles immediately.
+    drop(active);
+    drop(priming);
+
+    // Send RTCP BYE (PT=203) from port 6970 -> <roku_ip>:5150 with bounded timeout (<= 500ms).
+    if shutdown.load(Ordering::Relaxed) || current_ssrc.is_some() {
+        let bye = encode_bye();
+        let start = Instant::now();
+        match rtp_sock.send_to(&bye, roku_rtcp_dest) {
+            Ok(_) => info!(
+                "Sent RTCP BYE to {roku_rtcp_dest} in {}ms",
+                start.elapsed().as_millis()
+            ),
+            Err(e) => debug!("RTCP BYE send failed (Roku may already be off): {e}"),
+        }
+    }
+
+    Ok(())
+}
+
+fn send_rtcp(sock: &UdpSocket, dest: SocketAddr, payload: &[u8]) {
+    if let Err(e) = sock.send_to(payload, dest) {
+        debug!("Failed to send RTCP packet to {dest}: {e}");
+    }
+}

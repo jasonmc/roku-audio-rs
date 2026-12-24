@@ -55,10 +55,145 @@ impl From<tungstenite::Error> for EcpError {
     }
 }
 
+/// Probe whether `<roku_ip>:<port>` accepts TCP connections.
+pub fn probe_tcp_port(roku_ip: IpAddr, port: u16, timeout: Duration) -> bool {
+    let addr = SocketAddr::new(roku_ip, port);
+    TcpStream::connect_timeout(&addr, timeout).is_ok()
+}
+
 /// Probe whether `<roku_ip>:8060` accepts TCP connections (used in reconnect loop).
 pub fn probe_tcp(roku_ip: IpAddr, timeout: Duration) -> bool {
-    let addr = SocketAddr::new(roku_ip, ECP_PORT);
-    TcpStream::connect_timeout(&addr, timeout).is_ok()
+    probe_tcp_port(roku_ip, ECP_PORT, timeout)
+}
+
+/// Configuration for the ECP-2 connection & reconnect supervisor loop.
+#[derive(Debug, Clone)]
+pub struct ReconnectConfig {
+    pub roku_ip: IpAddr,
+    pub ecp_port: u16,
+    pub rtp_port: u16,
+    pub poll_interval: Duration,
+    pub tcp_probe_timeout: Duration,
+    pub no_reconnect: bool,
+}
+
+/// Outcome of [`run_reconnect_loop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopExit {
+    /// Exited cleanly due to shutdown signal or clean remote close under `--no-reconnect`.
+    Clean,
+    /// Exited due to an error or unexpected disconnect under `--no-reconnect`.
+    Error,
+}
+
+/// Supervises the ECP-2 WebSocket lifecycle and reconnect loop:
+/// 1. Polls TCP `<roku_ip>:<ecp_port>` until reachable.
+/// 2. Calls `start_session()` before opening ECP-2 so UDP listeners are ready.
+/// 3. Connects ECP-2, authenticates, requests datagram audio, and runs until disconnect.
+/// 4. Drops the session guard immediately on disconnect (tearing down PipeWire so DAC idles).
+/// 5. Unless `no_reconnect` is true, polls every `poll_interval` and reconnects cleanly.
+pub fn run_reconnect_loop<G, F>(
+    cfg: &ReconnectConfig,
+    shutdown: &AtomicBool,
+    mut start_session: F,
+) -> LoopExit
+where
+    F: FnMut() -> io::Result<G>,
+{
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return LoopExit::Clean;
+        }
+
+        if !probe_tcp_port(cfg.roku_ip, cfg.ecp_port, cfg.tcp_probe_timeout) {
+            if cfg.no_reconnect {
+                warn!(
+                    "Roku at {}:{} is unreachable (--no-reconnect set)",
+                    cfg.roku_ip, cfg.ecp_port
+                );
+                return LoopExit::Error;
+            }
+            info!(
+                "Roku at {}:{} is not reachable; retrying in {}s...",
+                cfg.roku_ip,
+                cfg.ecp_port,
+                cfg.poll_interval.as_secs()
+            );
+            if !sleep_interruptible(cfg.poll_interval, shutdown) {
+                return LoopExit::Clean;
+            }
+            continue;
+        }
+
+        let session_guard = match start_session() {
+            Ok(g) => g,
+            Err(e) => {
+                warn!("Failed to start audio session: {e}");
+                return LoopExit::Error;
+            }
+        };
+
+        let mut clean_remote_close = false;
+        match EcpConnection::connect_and_start_audio_on_port(
+            cfg.roku_ip,
+            cfg.ecp_port,
+            cfg.rtp_port,
+            shutdown,
+        ) {
+            Ok(mut conn) => match conn.run_until_disconnect(shutdown) {
+                Ok(()) => {
+                    clean_remote_close = true;
+                }
+                Err(EcpError::Shutdown) => {}
+                Err(e) => {
+                    warn!("ECP-2 session ended: {e}");
+                }
+            },
+            Err(EcpError::Shutdown) => {}
+            Err(e) => {
+                warn!("ECP-2 connection/handshake failed: {e}");
+            }
+        }
+
+        // Tear down UDP/PipeWire audio session immediately so the DAC idles.
+        drop(session_guard);
+
+        if shutdown.load(Ordering::Relaxed) {
+            return LoopExit::Clean;
+        }
+
+        if cfg.no_reconnect {
+            return if clean_remote_close {
+                LoopExit::Clean
+            } else {
+                LoopExit::Error
+            };
+        }
+
+        info!(
+            "Session disconnected; polling {}:{} every {}s to reconnect...",
+            cfg.roku_ip,
+            cfg.ecp_port,
+            cfg.poll_interval.as_secs()
+        );
+        if !sleep_interruptible(cfg.poll_interval, shutdown) {
+            return LoopExit::Clean;
+        }
+    }
+}
+
+/// Sleep for `duration`, waking promptly if `shutdown` becomes true.
+/// Returns `true` if the full duration elapsed, `false` if interrupted by shutdown.
+pub fn sleep_interruptible(duration: Duration, shutdown: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if shutdown.load(Ordering::Relaxed) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+    !shutdown.load(Ordering::Relaxed)
 }
 
 pub struct EcpConnection {
@@ -74,7 +209,17 @@ impl EcpConnection {
         rtp_port: u16,
         shutdown: &AtomicBool,
     ) -> Result<Self, EcpError> {
-        let addr = SocketAddr::new(roku_ip, ECP_PORT);
+        Self::connect_and_start_audio_on_port(roku_ip, ECP_PORT, rtp_port, shutdown)
+    }
+
+    /// Connect to `ws://<roku_ip>:<ecp_port>/ecp-session` and complete ECP-2 auth + datagram setup.
+    pub fn connect_and_start_audio_on_port(
+        roku_ip: IpAddr,
+        ecp_port: u16,
+        rtp_port: u16,
+        shutdown: &AtomicBool,
+    ) -> Result<Self, EcpError> {
+        let addr = SocketAddr::new(roku_ip, ecp_port);
         info!("Connecting to Roku ECP-2 at ws://{addr}/ecp-session");
 
         let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
@@ -83,7 +228,7 @@ impl EcpConnection {
         tcp.set_read_timeout(Some(READ_POLL_TIMEOUT))?;
         tcp.set_write_timeout(Some(CONNECT_TIMEOUT))?;
 
-        let host_header = format!("{roku_ip}:{ECP_PORT}");
+        let host_header = format!("{roku_ip}:{ecp_port}");
         let uri = format!("ws://{host_header}/ecp-session");
         let request = Request::builder()
             .method("GET")

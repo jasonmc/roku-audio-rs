@@ -17,16 +17,45 @@ use crate::rtp::{
 };
 
 const UDP_POLL_TIMEOUT: Duration = Duration::from_millis(5);
-const RTP_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_RTP_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_HANDSHAKE_START_DELAY: Duration = Duration::from_secs(1);
 const DEBUG_STATS_INTERVAL: Duration = Duration::from_secs(2);
 const BYE_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub struct SessionConfig {
     pub roku_ip: IpAddr,
+    pub rtp_port: u16,
+    pub rtcp_recv_port: u16,
+    pub roku_rtcp_port: u16,
     pub sync_delay_ms: u32,
     pub jitter_ms: u32,
     pub target_object: Option<String>,
     pub debug_stats: bool,
+    pub rtp_idle_timeout: Duration,
+    pub handshake_start_delay: Duration,
+}
+
+impl SessionConfig {
+    pub fn new(
+        roku_ip: IpAddr,
+        sync_delay_ms: u32,
+        jitter_ms: u32,
+        target_object: Option<String>,
+        debug_stats: bool,
+    ) -> Self {
+        Self {
+            roku_ip,
+            rtp_port: RTP_PORT,
+            rtcp_recv_port: RTCP_RECV_PORT,
+            roku_rtcp_port: ROKU_RTCP_PORT,
+            sync_delay_ms,
+            jitter_ms,
+            target_object,
+            debug_stats,
+            rtp_idle_timeout: DEFAULT_RTP_IDLE_TIMEOUT,
+            handshake_start_delay: DEFAULT_HANDSHAKE_START_DELAY,
+        }
+    }
 }
 
 struct PrimingBuffer {
@@ -35,9 +64,9 @@ struct PrimingBuffer {
     metrics: Arc<AudioMetrics>,
 }
 
-struct ActiveStream {
+struct ActiveStream<O> {
     prod: HeapProd<f32>,
-    _pw: PipeWireOutput,
+    _output: O,
     metrics: Arc<AudioMetrics>,
 }
 
@@ -48,30 +77,54 @@ pub fn run_audio_session(
     session_stop: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let rtp_sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, RTP_PORT))?;
+    run_audio_session_with_output(
+        cfg,
+        session_stop,
+        shutdown,
+        |cons, target_frames, target_object, metrics| {
+            PipeWireOutput::start(cons, target_frames, target_object, metrics)
+        },
+    )
+}
+
+/// Generic version of [`run_audio_session`] allowing tests to inject a lightweight audio sink
+/// in place of a live PipeWire daemon while exercising the full UDP/RTP/RTCP/Opus/jitter/ringbuf pipeline.
+pub fn run_audio_session_with_output<O, F>(
+    cfg: SessionConfig,
+    session_stop: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    mut start_output: F,
+) -> io::Result<()>
+where
+    F: FnMut(HeapCons<f32>, usize, Option<String>, Arc<AudioMetrics>) -> Result<O, String>,
+{
+    let rtp_sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, cfg.rtp_port))?;
     rtp_sock.set_read_timeout(Some(UDP_POLL_TIMEOUT))?;
     rtp_sock.set_write_timeout(Some(BYE_WRITE_TIMEOUT))?;
 
-    let rtcp_sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, RTCP_RECV_PORT))?;
+    let rtcp_sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, cfg.rtcp_recv_port))?;
     rtcp_sock.set_nonblocking(true)?;
 
-    let roku_rtcp_dest = SocketAddr::new(cfg.roku_ip, ROKU_RTCP_PORT);
+    let roku_rtcp_dest = SocketAddr::new(cfg.roku_ip, cfg.roku_rtcp_port);
     info!(
-        "Listening for RTP on 0.0.0.0:{RTP_PORT}, RTCP on 0.0.0.0:{RTCP_RECV_PORT} (sending RTCP from :{RTP_PORT} -> {roku_rtcp_dest})"
+        "Listening for RTP on 0.0.0.0:{}, RTCP on 0.0.0.0:{} (sending RTCP from :{} -> {roku_rtcp_dest})",
+        cfg.rtp_port, cfg.rtcp_recv_port, cfg.rtp_port
     );
 
     let mut decoder = OpusDecoder::new(SAMPLE_RATE, CHANNELS)
         .map_err(|e| io::Error::other(format!("failed to initialize libopus decoder: {e}")))?;
     let mut jitter = JitterBuffer::new(cfg.jitter_ms);
-    let mut handshake = RtcpHandshake::new(cfg.sync_delay_ms);
+    let mut handshake =
+        RtcpHandshake::with_start_delay(cfg.sync_delay_ms, cfg.handshake_start_delay);
 
-    let target_frames = ((cfg.jitter_ms as usize) * (SAMPLE_RATE as usize) / 1000).max(FRAME_SAMPLES);
+    let target_frames =
+        ((cfg.jitter_ms as usize) * (SAMPLE_RATE as usize) / 1000).max(FRAME_SAMPLES);
     let ring_capacity_frames = (target_frames * 4).max(SAMPLE_RATE as usize);
     let ring_capacity_samples = ring_capacity_frames * CHANNELS;
     let max_ring_frames = target_frames + (SAMPLE_RATE as usize / 4); // target + 250ms ceiling
 
     let mut priming: Option<PrimingBuffer> = None;
-    let mut active: Option<ActiveStream> = None;
+    let mut active: Option<ActiveStream<O>> = None;
     let mut last_rtp_at: Option<Instant> = None;
     let mut last_stats_at = Instant::now();
     let mut current_ssrc: Option<u32> = None;
@@ -81,7 +134,7 @@ pub fn run_audio_session(
     let mut pcm_buf = [0.0_f32; FRAME_PCM_LEN * 2];
 
     while !session_stop.load(Ordering::Relaxed) && !shutdown.load(Ordering::Relaxed) {
-        // 1. Receive RTP packet on port 6970 (blocks up to 5ms).
+        // 1. Receive RTP packet on rtp_port (blocks up to 5ms).
         match rtp_sock.recv_from(&mut rtp_buf) {
             Ok((n, src)) => {
                 let now = Instant::now();
@@ -119,7 +172,7 @@ pub fn run_audio_session(
 
         let now = Instant::now();
 
-        // 2. Drain any incoming RTCP packets on port 6971.
+        // 2. Drain any incoming RTCP packets on rtcp_recv_port.
         loop {
             match rtcp_sock.recv_from(&mut rtcp_buf) {
                 Ok((n, _src)) => {
@@ -135,18 +188,18 @@ pub fn run_audio_session(
             }
         }
 
-        // 3. Advance RTCP handshake / periodic RR timer (sent from port 6970 -> <roku_ip>:5150).
+        // 3. Advance RTCP handshake / periodic RR timer (sent from rtp_port -> <roku_ip>:5150).
         if let Some(pkt) = handshake.poll(now) {
             send_rtcp(&rtp_sock, roku_rtcp_dest, &pkt);
         }
 
-        // 4. Tear down PipeWire stream if RTP has gone idle so the DAC suspends.
+        // 4. Tear down audio output if RTP has gone idle so the DAC suspends.
         if let Some(last) = last_rtp_at {
-            if now.duration_since(last) >= RTP_IDLE_TIMEOUT {
+            if now.duration_since(last) >= cfg.rtp_idle_timeout {
                 if active.is_some() || priming.is_some() {
                     info!(
-                        "No RTP packets for {}s; tearing down PipeWire stream so DAC can idle",
-                        RTP_IDLE_TIMEOUT.as_secs()
+                        "No RTP packets for {}ms; tearing down audio output so DAC can idle",
+                        cfg.rtp_idle_timeout.as_millis()
                     );
                     active = None;
                     priming = None;
@@ -215,7 +268,7 @@ pub fn run_audio_session(
             }
         }
 
-        // 7. Once primed to jitter_ms midpoint, connect the PipeWire stream!
+        // 7. Once primed to jitter_ms midpoint, connect the audio output stream.
         if active.is_none() {
             let ready = priming
                 .as_ref()
@@ -223,22 +276,21 @@ pub fn run_audio_session(
                 .unwrap_or(false);
             if ready {
                 let p = priming.take().unwrap();
-                match PipeWireOutput::start(
+                match start_output(
                     p.cons,
                     target_frames,
                     cfg.target_object.clone(),
                     Arc::clone(&p.metrics),
                 ) {
-                    Ok(pw) => {
+                    Ok(output) => {
                         active = Some(ActiveStream {
                             prod: p.prod,
-                            _pw: pw,
+                            _output: output,
                             metrics: p.metrics,
                         });
                     }
                     Err(e) => {
-                        error!("Failed to start PipeWire stream: {e}");
-                        // Reset priming and retry shortly while RTP continues.
+                        error!("Failed to start audio stream: {e}");
                         jitter.reset();
                     }
                 }
@@ -279,11 +331,11 @@ pub fn run_audio_session(
         }
     }
 
-    // Tear down PipeWire stream first so DAC idles immediately.
+    // Tear down audio output first so DAC idles immediately.
     drop(active);
     drop(priming);
 
-    // Send RTCP BYE (PT=203) from port 6970 -> <roku_ip>:5150 with bounded timeout (<= 500ms).
+    // Send RTCP BYE (PT=203) from rtp_port -> <roku_ip>:roku_rtcp_port with bounded timeout.
     if shutdown.load(Ordering::Relaxed) || current_ssrc.is_some() {
         let bye = encode_bye();
         let start = Instant::now();

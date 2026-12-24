@@ -255,13 +255,19 @@ pub enum HandshakeState {
 
 pub struct RtcpHandshake {
     initial_delay_us: u32,
+    start_delay: Duration,
     state: HandshakeState,
 }
 
 impl RtcpHandshake {
     pub fn new(sync_delay_ms: u32) -> Self {
+        Self::with_start_delay(sync_delay_ms, HANDSHAKE_START_DELAY)
+    }
+
+    pub fn with_start_delay(sync_delay_ms: u32, start_delay: Duration) -> Self {
         Self {
             initial_delay_us: sync_delay_ms.saturating_mul(1000),
+            start_delay,
             state: HandshakeState::WaitingForRtp,
         }
     }
@@ -362,7 +368,7 @@ impl RtcpHandshake {
         match &mut self.state {
             HandshakeState::WaitingForRtp => None,
             HandshakeState::DelayBeforeStart { ssrc, first_rtp_at } => {
-                if now.duration_since(*first_rtp_at) >= HANDSHAKE_START_DELAY {
+                if now.duration_since(*first_rtp_at) >= self.start_delay {
                     let ssrc = *ssrc;
                     let delay_us = self.initial_delay_us;
                     debug!("Starting RTCP handshake: sending VDLY ({delay_us} us)");

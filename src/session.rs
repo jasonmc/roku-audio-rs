@@ -132,9 +132,9 @@ where
         ((cfg.jitter_ms as usize) * (SAMPLE_RATE as usize) / 1000).max(DEFAULT_FRAME_SAMPLES);
     let ring_capacity_frames = (target_frames * 4).max(SAMPLE_RATE as usize);
     let ring_capacity_samples = ring_capacity_frames * CHANNELS;
-    // Cap ring buffer latency at target + 80ms so post-stall bursts never leave audio
+    // Cap ring buffer latency at target + 120ms so post-stall bursts never leave audio
     // hundreds of milliseconds behind video waiting minutes for ±500ppm rate-match to drain.
-    let max_ring_frames = target_frames + ((SAMPLE_RATE as usize) * 80 / 1000);
+    let max_ring_frames = target_frames + ((SAMPLE_RATE as usize) * 120 / 1000);
 
     let mut priming: Option<PrimingBuffer> = None;
     let mut active: Option<ActiveStream<O>> = None;
@@ -271,7 +271,9 @@ where
             (None, None) => 0,
         };
         let queued_frames_est = jitter.buffered_packets().saturating_mul(frame_samples);
-        let burst_high_water = target_frames + frame_samples.saturating_mul(4);
+        // Trigger burst trim only on genuine post-stall backlogs (> target + 100ms),
+        // leaving plenty of headroom for normal PipeWire quantum + Wi-Fi jitter swings.
+        let burst_high_water = target_frames + ((SAMPLE_RATE as usize) * 100 / 1000);
         if jitter.buffered_packets() > 1 && occupied_frames_now + queued_frames_est > burst_high_water {
             let room_frames = target_frames.saturating_sub(occupied_frames_now);
             let keep_packets = (room_frames / frame_samples.max(1)).max(1);

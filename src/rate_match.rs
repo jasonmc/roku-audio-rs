@@ -30,7 +30,7 @@ impl RateMatchController {
     /// Closed-loop tuning:
     /// - Natural frequency `wn = 0.015 rad/s` (~66 s time constant)
     /// - Damping ratio `zeta = 1.2` (overdamped, no oscillation)
-    /// - EMA pre-filter `tau = 0.5 s` (suppresses 50 Hz 20 ms packet-arrival sawtooth)
+    /// - EMA pre-filter `tau = 2.0 s` (smooths out 10 ms arrival sawtooth & brief Wi-Fi dips)
     pub fn new(target_frames: usize) -> Self {
         let wn = 0.015_f64;
         let zeta = 1.2_f64;
@@ -38,7 +38,7 @@ impl RateMatchController {
             target_frames: target_frames as f64,
             sample_rate: SAMPLE_RATE as f64,
             max_ppm: DEFAULT_MAX_PPM,
-            ema_tau_s: 0.5,
+            ema_tau_s: 2.0,
             kp_ppm_per_s: 2.0 * zeta * wn * 1_000_000.0,
             ki_ppm_per_s2: wn * wn * 1_000_000.0,
             err_filtered_s: 0.0,
@@ -143,7 +143,7 @@ mod tests {
 
         // Once fill returns to target, rate must decay back near 0 ppm quickly
         // (proving the integrator did not wind all the way up to +500 ppm).
-        for _ in 0..500 {
+        for _ in 0..1_200 {
             ctrl.update(2880, 512);
         }
         assert!(

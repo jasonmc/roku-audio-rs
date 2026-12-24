@@ -63,13 +63,18 @@ impl RateMatchController {
         let alpha = dt / (self.ema_tau_s + dt);
         self.err_filtered_s += alpha * (raw_err_s - self.err_filtered_s);
 
-        // Proportional + clamped integral (anti-windup).
-        let next_integral = (self.integral_ppm + self.ki_ppm_per_s2 * self.err_filtered_s * dt)
+        // Conditional-integration PI with anti-windup: do not integrate further into saturation.
+        let p_term = self.kp_ppm_per_s * self.err_filtered_s;
+        let candidate_integral = (self.integral_ppm + self.ki_ppm_per_s2 * self.err_filtered_s * dt)
             .clamp(-self.max_ppm, self.max_ppm);
-        self.integral_ppm = next_integral;
+        let unsaturated = p_term + candidate_integral;
+        let pushing_into_saturation = (unsaturated > self.max_ppm && self.err_filtered_s > 0.0)
+            || (unsaturated < -self.max_ppm && self.err_filtered_s < 0.0);
+        if !pushing_into_saturation {
+            self.integral_ppm = candidate_integral;
+        }
 
-        self.current_ppm = (self.kp_ppm_per_s * self.err_filtered_s + self.integral_ppm)
-            .clamp(-self.max_ppm, self.max_ppm);
+        self.current_ppm = (p_term + self.integral_ppm).clamp(-self.max_ppm, self.max_ppm);
 
         self.rate()
     }
@@ -127,12 +132,24 @@ mod tests {
     }
 
     #[test]
-    fn clamps_rate_within_bounded_ppm() {
+    fn clamps_rate_within_bounded_ppm_without_integral_windup() {
         let mut ctrl = RateMatchController::new(2880);
-        for _ in 0..10_000 {
-            ctrl.update(48_000, 512);
+        // Sustained +60ms overshoot saturates P+I at +max_ppm.
+        for _ in 0..5_000 {
+            ctrl.update(5760, 512);
         }
         assert!((ctrl.current_ppm() - DEFAULT_MAX_PPM).abs() < 1e-9);
         assert!((ctrl.rate() - (1.0 + DEFAULT_MAX_PPM * 1e-6)).abs() < 1e-12);
+
+        // Once fill returns to target, rate must decay back near 0 ppm quickly
+        // (proving the integrator did not wind all the way up to +500 ppm).
+        for _ in 0..500 {
+            ctrl.update(2880, 512);
+        }
+        assert!(
+            ctrl.current_ppm().abs() < 25.0,
+            "expected anti-windup recovery near 0 ppm, got {}",
+            ctrl.current_ppm()
+        );
     }
 }

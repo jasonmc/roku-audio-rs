@@ -72,6 +72,8 @@ struct RtState {
     pi: RateMatchController,
     metrics: Arc<AudioMetrics>,
     io_rate_match: *mut spa::sys::spa_io_rate_match,
+    target_frames: usize,
+    started: bool,
 }
 
 impl PipeWireOutput {
@@ -183,6 +185,8 @@ fn run_pw_loop(
         pi: RateMatchController::new(target_frames),
         metrics: Arc::clone(&metrics),
         io_rate_match: ptr::null_mut(),
+        target_frames,
+        started: false,
     };
 
     let _listener = match stream
@@ -240,6 +244,18 @@ fn run_pw_loop(
             } else {
                 max_frames
             };
+
+            // On the very first RT cycle, discard any excess audio that accumulated while
+            // PipeWire was transitioning Connecting -> Streaming so latency starts at
+            // target_frames instead of overshooting and winding up the PI controller.
+            if !data.started {
+                data.started = true;
+                let avail_frames = data.consumer.occupied_len() / CHANNELS;
+                let desired_start = data.target_frames.saturating_add(target_n_frames);
+                if avail_frames > desired_start {
+                    data.consumer.skip((avail_frames - desired_start) * CHANNELS);
+                }
+            }
 
             let total_samples = target_n_frames * CHANNELS;
             let mut copied_samples = 0usize;
@@ -332,6 +348,7 @@ fn run_pw_loop(
 
     // Apply PI rate-match updates via SPA_PROP_rate on the non-RT PipeWire main loop thread.
     let last_applied_rate = Cell::new(1.0_f64);
+    let logged_rate_ok = Cell::new(false);
     let stream_for_timer = stream.clone();
     let metrics_for_timer = Arc::clone(&metrics);
     let rate_timer = mainloop.loop_().add_timer(move |_| {
@@ -344,13 +361,20 @@ fn run_pw_loop(
             match stream_for_timer.set_control(spa::sys::SPA_PROP_rate, &[val]) {
                 Ok(()) => {
                     last_applied_rate.set(target_rate);
-                    trace!(
-                        "Applied PipeWire SPA_PROP_rate={target_rate:.7} ({:+.1} ppm)",
-                        metrics_for_timer.rate_ppm()
-                    );
+                    if !logged_rate_ok.replace(true) {
+                        debug!(
+                            "PipeWire SPA_PROP_rate control active (initial rate={target_rate:.7}, {:+.1} ppm)",
+                            metrics_for_timer.rate_ppm()
+                        );
+                    } else {
+                        trace!(
+                            "Applied PipeWire SPA_PROP_rate={target_rate:.7} ({:+.1} ppm)",
+                            metrics_for_timer.rate_ppm()
+                        );
+                    }
                 }
                 Err(e) => {
-                    trace!("SPA_PROP_rate set_control deferred: {e}");
+                    debug!("SPA_PROP_rate set_control error: {e}");
                 }
             }
         }

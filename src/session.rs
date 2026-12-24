@@ -147,41 +147,47 @@ where
     let mut pcm_buf = vec![0.0_f32; MAX_FRAME_PCM_LEN];
 
     while !session_stop.load(Ordering::Relaxed) && !shutdown.load(Ordering::Relaxed) {
-        // 1. Receive RTP packet on rtp_port (blocks up to 5ms).
+        // 1. Receive RTP packet(s) on rtp_port: wait up to 5ms for the first packet, then drain
+        //    any remaining queued burst packets from the kernel socket buffer before popping the
+        //    jitter buffer so reordered burst packets are never prematurely marked lost.
+        let mut got_packet = false;
         match rtp_sock.recv_from(&mut rtp_buf) {
             Ok((n, src)) => {
+                got_packet = true;
                 let now = Instant::now();
-                if let Some(pkt) = parse_rtp_packet(&rtp_buf[..n]) {
-                    if pkt.payload_type == OPUS_PAYLOAD_TYPE && !pkt.payload.is_empty() {
-                        if current_ssrc != Some(pkt.ssrc) {
-                            if current_ssrc.is_some() {
-                                info!(
-                                    "RTP SSRC changed (0x{:08x} -> 0x{:08x}); resetting jitter buffer",
-                                    current_ssrc.unwrap_or(0),
-                                    pkt.ssrc
-                                );
-                                jitter.reset();
-                            }
-                            current_ssrc = Some(pkt.ssrc);
-                        }
-                        last_rtp_at = Some(now);
-                        stalled_since = None;
-                        handshake.on_rtp(pkt.ssrc, pkt.sequence_number, pkt.timestamp, now);
-                        jitter.push(pkt.sequence_number, pkt.payload.to_vec(), now);
-                    } else {
-                        debug!(
-                            "Ignoring RTP packet from {src} with PT={} len={}",
-                            pkt.payload_type,
-                            pkt.payload.len()
-                        );
-                    }
-                }
+                ingest_rtp_datagram(
+                    &rtp_buf[..n],
+                    src,
+                    now,
+                    &mut current_ssrc,
+                    &mut last_rtp_at,
+                    &mut stalled_since,
+                    &mut handshake,
+                    &mut jitter,
+                );
             }
             Err(ref e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {}
             Err(e) => {
                 warn!("RTP recv error: {e}");
             }
+        }
+
+        if got_packet && rtp_sock.set_nonblocking(true).is_ok() {
+            while let Ok((n, src)) = rtp_sock.recv_from(&mut rtp_buf) {
+                let now = Instant::now();
+                ingest_rtp_datagram(
+                    &rtp_buf[..n],
+                    src,
+                    now,
+                    &mut current_ssrc,
+                    &mut last_rtp_at,
+                    &mut stalled_since,
+                    &mut handshake,
+                    &mut jitter,
+                );
+            }
+            let _ = rtp_sock.set_nonblocking(false);
         }
 
         let now = Instant::now();
@@ -255,8 +261,10 @@ where
         }
 
         // 6. Drain jitter buffer -> Opus decode (normal / FEC / PLC) -> SPSC ringbuf.
+        // Only force empty-buffer PLC when < 1 frame remains in the ring buffer (right before
+        // PipeWire would underrun), so Wi-Fi jitter bursts don't prematurely advance next_seq.
         let force_conceal = match &active {
-            Some(a) => (a.prod.occupied_len() / CHANNELS) < frame_samples * 2,
+            Some(a) => (a.prod.occupied_len() / CHANNELS) < frame_samples,
             None => false,
         };
 
@@ -348,17 +356,19 @@ where
             if let Some(ref a) = active {
                 let ring_ms = a.metrics.ringbuf_frames() as f64 * 1000.0 / SAMPLE_RATE as f64;
                 debug!(
-                    "stats: depth={:.1}ms (ring={:.1}ms + jb={:.1}ms) frame={}samp rx={} reordered={} lost={} fec={} plc={} underruns={} rate={:+.1}ppm",
+                    "stats: depth={:.1}ms (ring={:.1}ms + jb={:.1}ms) frame={}samp rx={} reordered={} late={} lost={} fec={} plc={} underruns={} rr={} rate={:+.1}ppm",
                     ring_ms + pkt_depth_ms,
                     ring_ms,
                     pkt_depth_ms,
                     frame_samples,
                     jst.received,
                     jst.reordered,
+                    jst.late_dropped,
                     jst.lost,
                     jst.fec,
                     jst.plc,
                     a.metrics.underruns(),
+                    handshake.rr_sent(),
                     a.metrics.rate_ppm(),
                 );
             } else if let Some(ref p) = priming {
@@ -394,6 +404,43 @@ where
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_rtp_datagram(
+    data: &[u8],
+    src: SocketAddr,
+    now: Instant,
+    current_ssrc: &mut Option<u32>,
+    last_rtp_at: &mut Option<Instant>,
+    stalled_since: &mut Option<Instant>,
+    handshake: &mut RtcpHandshake,
+    jitter: &mut JitterBuffer,
+) {
+    if let Some(pkt) = parse_rtp_packet(data) {
+        if pkt.payload_type == OPUS_PAYLOAD_TYPE && !pkt.payload.is_empty() {
+            if *current_ssrc != Some(pkt.ssrc) {
+                if let Some(prev) = *current_ssrc {
+                    info!(
+                        "RTP SSRC changed (0x{prev:08x} -> 0x{:08x}); resetting jitter buffer",
+                        pkt.ssrc
+                    );
+                    jitter.reset();
+                }
+                *current_ssrc = Some(pkt.ssrc);
+            }
+            *last_rtp_at = Some(now);
+            *stalled_since = None;
+            handshake.on_rtp(pkt.ssrc, pkt.sequence_number, pkt.timestamp, now);
+            jitter.push(pkt.sequence_number, pkt.payload.to_vec(), now);
+        } else {
+            debug!(
+                "Ignoring RTP packet from {src} with PT={} len={}",
+                pkt.payload_type,
+                pkt.payload.len()
+            );
+        }
+    }
 }
 
 fn send_rtcp(sock: &UdpSocket, dest: SocketAddr, payload: &[u8]) {

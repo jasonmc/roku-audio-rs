@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use tracing::{debug, info};
+use tracing::{debug, info, trace};
 
 use crate::opus::SAMPLE_RATE;
 
@@ -489,6 +489,7 @@ pub struct RtcpHandshake {
     start_delay: Duration,
     state: HandshakeState,
     stats: Option<RtpReceptionStats>,
+    rr_sent: u64,
 }
 
 impl RtcpHandshake {
@@ -502,7 +503,12 @@ impl RtcpHandshake {
             start_delay,
             state: HandshakeState::WaitingForRtp,
             stats: None,
+            rr_sent: 0,
         }
+    }
+
+    pub fn rr_sent(&self) -> u64 {
+        self.rr_sent
     }
 
     pub fn state(&self) -> &HandshakeState {
@@ -668,7 +674,7 @@ impl RtcpHandshake {
                     let ssrc = *ssrc;
                     *last_rr = now;
                     let pkt = self.build_rr_packet(ssrc, now);
-                    debug!("Sending periodic 32-byte RTCP Receiver Report (SSRC=0x{ssrc:08x})");
+                    trace!("Sending periodic 32-byte RTCP Receiver Report (SSRC=0x{ssrc:08x})");
                     Some(pkt)
                 } else {
                     None
@@ -678,6 +684,7 @@ impl RtcpHandshake {
     }
 
     fn build_rr_packet(&mut self, ssrc: u32, now: Instant) -> Vec<u8> {
+        self.rr_sent += 1;
         let block = match self.stats {
             Some(ref mut stats) => stats.build_report_block(now),
             None => ReceptionReportBlock {

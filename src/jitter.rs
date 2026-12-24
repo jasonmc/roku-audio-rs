@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-const FRAME_DURATION: Duration = Duration::from_millis(20);
+const DEFAULT_FRAME_DURATION: Duration = Duration::from_millis(10);
+const MIN_FRAME_DURATION: Duration = Duration::from_micros(2500);
+const MAX_FRAME_DURATION: Duration = Duration::from_millis(120);
 const MAX_SEQ_JUMP: i64 = 500;
 
-/// Action produced when draining the jitter buffer for the next 20 ms frame.
+/// Action produced when draining the jitter buffer for the next audio frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopAction {
     /// Decode packet `seq` normally (`decode_fec = false`).
@@ -32,13 +34,15 @@ pub struct JitterStats {
 }
 
 /// Sequence-numbered RTP jitter buffer supporting out-of-order reassembly,
-/// 16-bit sequence wraparound, Opus in-band FEC, and PLC fallback.
+/// 16-bit sequence wraparound, Opus in-band FEC, PLC fallback, and dynamic frame duration.
 pub struct JitterBuffer {
     packets: BTreeMap<i64, Vec<u8>>,
     next_ext_seq: Option<i64>,
     highest_ext_seq: Option<i64>,
     gap_since: Option<Instant>,
     last_emit_at: Option<Instant>,
+    jitter_ms: u32,
+    frame_duration: Duration,
     reorder_window: Duration,
     max_packets: usize,
     stats: JitterStats,
@@ -46,11 +50,13 @@ pub struct JitterBuffer {
 
 impl JitterBuffer {
     /// Create a jitter buffer tuned for `jitter_ms` target buffering depth.
+    /// Defaults to 10 ms frame duration (Roku's observed 100 pps stream) and adapts
+    /// dynamically via [`Self::set_frame_duration`].
     pub fn new(jitter_ms: u32) -> Self {
         // Wait up to half of jitter_ms (clamped to 15..=40ms) for a missing
         // packet to arrive out-of-order before declaring it lost and invoking FEC/PLC.
         let reorder_ms = (jitter_ms / 2).clamp(15, 40);
-        let max_packets = ((jitter_ms / 20) as usize).saturating_mul(4).max(16);
+        let max_packets = compute_max_packets(jitter_ms, DEFAULT_FRAME_DURATION);
 
         Self {
             packets: BTreeMap::new(),
@@ -58,10 +64,24 @@ impl JitterBuffer {
             highest_ext_seq: None,
             gap_since: None,
             last_emit_at: None,
+            jitter_ms,
+            frame_duration: DEFAULT_FRAME_DURATION,
             reorder_window: Duration::from_millis(reorder_ms as u64),
             max_packets,
             stats: JitterStats::default(),
         }
+    }
+
+    /// Update the observed per-packet audio frame duration (e.g. 10 ms or 20 ms),
+    /// recalculating PLC pacing and buffer capacity automatically.
+    pub fn set_frame_duration(&mut self, duration: Duration) {
+        let clamped = duration.clamp(MIN_FRAME_DURATION, MAX_FRAME_DURATION);
+        self.frame_duration = clamped;
+        self.max_packets = compute_max_packets(self.jitter_ms, clamped);
+    }
+
+    pub fn frame_duration(&self) -> Duration {
+        self.frame_duration
     }
 
     pub fn stats(&self) -> JitterStats {
@@ -70,6 +90,11 @@ impl JitterBuffer {
 
     pub fn buffered_packets(&self) -> usize {
         self.packets.len()
+    }
+
+    /// Current buffered packet depth in milliseconds using the observed frame duration.
+    pub fn buffered_ms(&self) -> f64 {
+        (self.packets.len() as f64) * self.frame_duration.as_secs_f64() * 1000.0
     }
 
     pub fn reorder_window(&self) -> Duration {
@@ -157,7 +182,7 @@ impl JitterBuffer {
     /// - If `next_seq` is missing and a later packet is buffered, waits up to `reorder_window`
     ///   (or immediately if `force_conceal` is true, e.g. ring buffer is running low) before
     ///   emitting `PopAction::Fec` (when `next_seq + 1` is buffered) or `PopAction::Plc`.
-    /// - If no packets are buffered at all and `force_conceal` is true after a 20 ms frame interval,
+    /// - If no packets are buffered at all and `force_conceal` is true after one `frame_duration`,
     ///   emits `PopAction::Plc` so playback remains continuous across brief network blackouts.
     pub fn pop(&mut self, now: Instant, force_conceal: bool) -> Option<PopAction> {
         let next_ext = self.next_ext_seq?;
@@ -183,7 +208,7 @@ impl JitterBuffer {
         if !self.packets.is_empty() {
             let gap_start = *self.gap_since.get_or_insert(now);
             let gap_expired = now.duration_since(gap_start) >= self.reorder_window;
-            // Also release if buffer depth exceeds ~3 frames ahead of the gap so we don't stall.
+            // Release early if queued future span exceeds half of max capacity.
             let ahead_span = self
                 .packets
                 .keys()
@@ -199,11 +224,11 @@ impl JitterBuffer {
         }
 
         // 3. Buffer completely empty: only synthesize PLC if caller indicates the ring buffer
-        //    is running low and at least one 20ms frame interval has passed since the last emit.
+        //    is running low and at least one frame_duration has passed since the last emit.
         if force_conceal {
             let due = self
                 .last_emit_at
-                .map(|t| now.duration_since(t) >= FRAME_DURATION)
+                .map(|t| now.duration_since(t) >= self.frame_duration)
                 .unwrap_or(false);
             if due {
                 return Some(self.conceal_next(next_ext, now));
@@ -239,6 +264,13 @@ impl JitterBuffer {
     }
 }
 
+fn compute_max_packets(jitter_ms: u32, frame_duration: Duration) -> usize {
+    let jitter_us = (jitter_ms as u128) * 1000;
+    let frame_us = frame_duration.as_micros().max(1);
+    let target_packets = (jitter_us / frame_us) as usize;
+    target_packets.saturating_mul(4).max(16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,7 +291,7 @@ mod tests {
         );
 
         // Packet 12 arrives before 11 -> waits during reorder window.
-        let t1 = t0 + Duration::from_millis(20);
+        let t1 = t0 + Duration::from_millis(10);
         jb.push(12, vec![12], t1);
         assert_eq!(jb.pop(t1, false), None);
 
@@ -304,7 +336,7 @@ mod tests {
         );
 
         // Packet 101 is lost; packet 102 arrives.
-        let t1 = t0 + Duration::from_millis(40);
+        let t1 = t0 + Duration::from_millis(20);
         jb.push(102, vec![0xAA, 0xBB], t1);
         // Still waiting within reorder window.
         assert_eq!(jb.pop(t1 + Duration::from_millis(10), false), None);
@@ -347,7 +379,7 @@ mod tests {
         );
 
         // Packets 2 and 3 are lost; packet 4 arrives.
-        let t1 = t0 + Duration::from_millis(60);
+        let t1 = t0 + Duration::from_millis(30);
         jb.push(4, vec![4], t1);
 
         let t2 = t1 + jb.reorder_window();
@@ -392,7 +424,7 @@ mod tests {
         );
 
         // Packet 0 arrives before 65535.
-        let t1 = t0 + Duration::from_millis(20);
+        let t1 = t0 + Duration::from_millis(10);
         jb.push(0, vec![3], t1);
         assert_eq!(jb.pop(t1, false), None);
 
@@ -421,9 +453,9 @@ mod tests {
     }
 
     #[test]
-    fn emits_plc_when_empty_and_forced_after_frame_interval() {
+    fn emits_plc_when_empty_and_forced_using_dynamic_frame_duration() {
         let t0 = Instant::now();
-        let mut jb = JitterBuffer::new(60);
+        let mut jb = JitterBuffer::new(60); // default 10ms frame duration
 
         jb.push(50, vec![50], t0);
         assert_eq!(
@@ -434,13 +466,18 @@ mod tests {
             })
         );
 
-        // Before 20ms, even force_conceal returns None.
-        assert_eq!(jb.pop(t0 + Duration::from_millis(10), true), None);
-        // At 20ms with force_conceal, emits PLC for seq 51.
+        // Default 10ms: before 10ms -> None; at 10ms -> PLC.
+        assert_eq!(jb.pop(t0 + Duration::from_millis(5), true), None);
+        let t1 = t0 + Duration::from_millis(10);
+        assert_eq!(jb.pop(t1, true), Some(PopAction::Plc { missing_seq: 51 }));
+
+        // Dynamically switch to 20ms frame duration: at +10ms -> None; at +20ms -> PLC.
+        jb.set_frame_duration(Duration::from_millis(20));
+        assert_eq!(jb.pop(t1 + Duration::from_millis(10), true), None);
         assert_eq!(
-            jb.pop(t0 + Duration::from_millis(20), true),
-            Some(PopAction::Plc { missing_seq: 51 })
+            jb.pop(t1 + Duration::from_millis(20), true),
+            Some(PopAction::Plc { missing_seq: 52 })
         );
-        assert_eq!(jb.stats().plc, 1);
+        assert_eq!(jb.stats().plc, 2);
     }
 }

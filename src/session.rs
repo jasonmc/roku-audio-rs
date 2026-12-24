@@ -9,7 +9,10 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tracing::{debug, error, info, warn};
 
 use crate::jitter::{JitterBuffer, PopAction};
-use crate::opus::{OpusDecoder, CHANNELS, FRAME_PCM_LEN, FRAME_SAMPLES, SAMPLE_RATE};
+use crate::opus::{
+    frame_duration_from_samples, OpusDecoder, CHANNELS, DEFAULT_FRAME_SAMPLES, MAX_FRAME_PCM_LEN,
+    SAMPLE_RATE,
+};
 use crate::pipewire_out::{AudioMetrics, PipeWireOutput};
 use crate::rtp::{
     encode_bye, parse_rtp_packet, RtcpHandshake, OPUS_PAYLOAD_TYPE, ROKU_RTCP_PORT, RTCP_RECV_PORT,
@@ -126,7 +129,7 @@ where
         RtcpHandshake::with_start_delay(cfg.sync_delay_ms, cfg.handshake_start_delay);
 
     let target_frames =
-        ((cfg.jitter_ms as usize) * (SAMPLE_RATE as usize) / 1000).max(FRAME_SAMPLES);
+        ((cfg.jitter_ms as usize) * (SAMPLE_RATE as usize) / 1000).max(DEFAULT_FRAME_SAMPLES);
     let ring_capacity_frames = (target_frames * 4).max(SAMPLE_RATE as usize);
     let ring_capacity_samples = ring_capacity_frames * CHANNELS;
     let max_ring_frames = target_frames + (SAMPLE_RATE as usize / 4); // target + 250ms ceiling
@@ -137,10 +140,11 @@ where
     let mut stalled_since: Option<Instant> = None;
     let mut last_stats_at = Instant::now();
     let mut current_ssrc: Option<u32> = None;
+    let mut frame_samples = DEFAULT_FRAME_SAMPLES;
 
     let mut rtp_buf = [0u8; 2048];
     let mut rtcp_buf = [0u8; 2048];
-    let mut pcm_buf = [0.0_f32; FRAME_PCM_LEN * 2];
+    let mut pcm_buf = vec![0.0_f32; MAX_FRAME_PCM_LEN];
 
     while !session_stop.load(Ordering::Relaxed) && !shutdown.load(Ordering::Relaxed) {
         // 1. Receive RTP packet on rtp_port (blocks up to 5ms).
@@ -252,17 +256,31 @@ where
 
         // 6. Drain jitter buffer -> Opus decode (normal / FEC / PLC) -> SPSC ringbuf.
         let force_conceal = match &active {
-            Some(a) => (a.prod.occupied_len() / CHANNELS) < FRAME_SAMPLES * 2,
+            Some(a) => (a.prod.occupied_len() / CHANNELS) < frame_samples * 2,
             None => false,
         };
 
         while let Some(action) = jitter.pop(now, force_conceal) {
             let decoded_frames = match action {
-                PopAction::Packet { payload, .. } => decoder.decode_packet(&payload, &mut pcm_buf),
-                PopAction::Fec { next_payload, .. } => {
-                    decoder.decode_fec(&next_payload, FRAME_SAMPLES, &mut pcm_buf)
+                PopAction::Packet { payload, .. } => {
+                    let res = decoder.decode_packet(&payload, &mut pcm_buf);
+                    if let Ok(n_frames) = res {
+                        if n_frames > 0 && n_frames != frame_samples {
+                            frame_samples = n_frames;
+                            let dur = frame_duration_from_samples(n_frames);
+                            jitter.set_frame_duration(dur);
+                            debug!(
+                                "Detected Opus frame size: {n_frames} samples/ch ({:.1} ms)",
+                                dur.as_secs_f64() * 1000.0
+                            );
+                        }
+                    }
+                    res
                 }
-                PopAction::Plc { .. } => decoder.decode_plc(FRAME_SAMPLES, &mut pcm_buf),
+                PopAction::Fec { next_payload, .. } => {
+                    decoder.decode_fec(&next_payload, frame_samples, &mut pcm_buf)
+                }
+                PopAction::Plc { .. } => decoder.decode_plc(frame_samples, &mut pcm_buf),
             };
 
             match decoded_frames {
@@ -326,14 +344,15 @@ where
         if cfg.debug_stats && last_stats_at.elapsed() >= DEBUG_STATS_INTERVAL {
             last_stats_at = now;
             let jst = jitter.stats();
-            let pkt_depth_ms = (jitter.buffered_packets() * 20) as f64;
+            let pkt_depth_ms = jitter.buffered_ms();
             if let Some(ref a) = active {
                 let ring_ms = a.metrics.ringbuf_frames() as f64 * 1000.0 / SAMPLE_RATE as f64;
                 debug!(
-                    "stats: depth={:.1}ms (ring={:.1}ms + jb={:.0}ms) rx={} reordered={} lost={} fec={} plc={} underruns={} rate={:+.1}ppm",
+                    "stats: depth={:.1}ms (ring={:.1}ms + jb={:.1}ms) frame={}samp rx={} reordered={} lost={} fec={} plc={} underruns={} rate={:+.1}ppm",
                     ring_ms + pkt_depth_ms,
                     ring_ms,
                     pkt_depth_ms,
+                    frame_samples,
                     jst.received,
                     jst.reordered,
                     jst.lost,
@@ -345,8 +364,9 @@ where
             } else if let Some(ref p) = priming {
                 let ring_ms = (p.prod.occupied_len() / CHANNELS) as f64 * 1000.0 / SAMPLE_RATE as f64;
                 debug!(
-                    "stats (priming): depth={:.1}ms rx={} lost={} fec={} plc={}",
+                    "stats (priming): depth={:.1}ms frame={}samp rx={} lost={} fec={} plc={}",
                     ring_ms + pkt_depth_ms,
+                    frame_samples,
                     jst.received,
                     jst.lost,
                     jst.fec,

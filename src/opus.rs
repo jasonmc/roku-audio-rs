@@ -1,11 +1,22 @@
 use std::ffi::{c_char, c_int, CStr};
 use std::fmt;
 use std::ptr;
+use std::time::Duration;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
-pub const FRAME_SAMPLES: usize = 960; // 20 ms @ 48 kHz
-pub const FRAME_PCM_LEN: usize = FRAME_SAMPLES * CHANNELS;
+/// Default Opus frame size observed from Roku Private Listening (10 ms @ 48 kHz = 100 pps).
+/// Updated dynamically at runtime from the actual sample count returned by `decode_packet()`.
+pub const DEFAULT_FRAME_SAMPLES: usize = 480;
+/// Maximum Opus frame size per channel (120 ms @ 48 kHz per RFC 6716).
+pub const MAX_FRAME_SAMPLES: usize = 5760;
+pub const MAX_FRAME_PCM_LEN: usize = MAX_FRAME_SAMPLES * CHANNELS;
+
+/// Convert a per-channel sample count at 48 kHz to a `Duration`.
+pub fn frame_duration_from_samples(samples_per_channel: usize) -> Duration {
+    let us = ((samples_per_channel as u64).saturating_mul(1_000_000)) / (SAMPLE_RATE as u64);
+    Duration::from_micros(us.max(2500))
+}
 
 #[repr(C)]
 struct OpusDecoderRaw {
@@ -97,7 +108,7 @@ impl OpusDecoder {
 
     /// Reconstruct a lost frame using in-band FEC from the next packet (`decode_fec = 1`).
     /// Per libopus requirements, `frame_samples` must match the exact duration of the lost frame
-    /// (960 samples for 20 ms @ 48 kHz).
+    /// (e.g., 480 samples for 10 ms or 960 samples for 20 ms @ 48 kHz).
     pub fn decode_fec(
         &mut self,
         next_packet: &[u8],
@@ -163,12 +174,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decoder_creates_and_generates_plc_frame() {
+    fn decoder_creates_and_generates_plc_for_10ms_and_20ms_frames() {
         let mut dec = OpusDecoder::new(SAMPLE_RATE, CHANNELS).expect("create decoder");
-        let mut pcm = [0.0f32; FRAME_PCM_LEN];
-        let samples = dec
-            .decode_plc(FRAME_SAMPLES, &mut pcm)
-            .expect("PLC decode");
-        assert_eq!(samples, FRAME_SAMPLES);
+        let mut pcm = vec![0.0f32; MAX_FRAME_PCM_LEN];
+
+        let samples_10ms = dec.decode_plc(480, &mut pcm).expect("10ms PLC decode");
+        assert_eq!(samples_10ms, 480);
+        assert_eq!(frame_duration_from_samples(480), Duration::from_millis(10));
+
+        let samples_20ms = dec.decode_plc(960, &mut pcm).expect("20ms PLC decode");
+        assert_eq!(samples_20ms, 960);
+        assert_eq!(frame_duration_from_samples(960), Duration::from_millis(20));
     }
 }

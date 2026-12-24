@@ -14,7 +14,7 @@ use tungstenite::{accept_hdr, Message};
 
 use roku_audio::auth::compute_auth_response;
 use roku_audio::ecp::{run_reconnect_loop, LoopExit, ReconnectConfig};
-use roku_audio::opus::{CHANNELS, FRAME_PCM_LEN, FRAME_SAMPLES, SAMPLE_RATE};
+use roku_audio::opus::{CHANNELS, DEFAULT_FRAME_SAMPLES, SAMPLE_RATE};
 use roku_audio::pipewire_out::AudioMetrics;
 use roku_audio::rate_match::RateMatchController;
 use roku_audio::rtp::{
@@ -65,10 +65,10 @@ impl TestOpusEncoder {
         Self(raw)
     }
 
-    fn encode_sine_frame(&mut self, frame_index: usize) -> Vec<u8> {
-        let mut pcm = [0.0_f32; FRAME_PCM_LEN];
-        for i in 0..FRAME_SAMPLES {
-            let t = (frame_index * FRAME_SAMPLES + i) as f32 / SAMPLE_RATE as f32;
+    fn encode_sine_frame(&mut self, frame_index: usize, frame_samples: usize) -> Vec<u8> {
+        let mut pcm = vec![0.0_f32; frame_samples * CHANNELS];
+        for i in 0..frame_samples {
+            let t = (frame_index * frame_samples + i) as f32 / SAMPLE_RATE as f32;
             let sample = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.5;
             pcm[i * 2] = sample;
             pcm[i * 2 + 1] = sample;
@@ -78,7 +78,7 @@ impl TestOpusEncoder {
             opus_encode_float(
                 self.0,
                 pcm.as_ptr(),
-                FRAME_SAMPLES as c_int,
+                frame_samples as c_int,
                 out.as_mut_ptr(),
                 out.len() as i32,
             )
@@ -333,19 +333,20 @@ fn full_e2e_ecp_rtp_rtcp_opus_idle_and_bye() {
         let mut vdly_mismatched_sent = false;
         let mut xdly_matched_sent = false;
         let mut ncli_sent = false;
-        let mut valid_32_byte_rr_received = false;
+        let mut valid_32_byte_rr_count = 0usize;
         let mut rtcp_buf = [0u8; 512];
 
         let sr_ntp_sec = 0x1111_2222u32;
         let sr_ntp_frac = 0x3333_4444u32;
         let expected_lsr = ntp_to_lsr(sr_ntp_sec, sr_ntp_frac);
 
-        // Burst 1: 30 frames (600 ms) of 440 Hz stereo Opus audio.
+        // Burst 1: 90 frames of 10 ms (480 samples/ch, 900 ms total) — matching real Roku 100 pps.
         // Deliberately swap seq 5 & 6 (reorder) and drop seq 12 (loss -> FEC).
+        let frame_samples = DEFAULT_FRAME_SAMPLES; // 480 samples = 10ms @ 48kHz
         let mut delayed_pkt5: Option<Vec<u8>> = None;
-        for i in 0..30u16 {
-            let payload = enc.encode_sine_frame(i as usize);
-            let pkt = build_rtp_packet(i, (i as u32) * (FRAME_SAMPLES as u32), ssrc, &payload);
+        for i in 0..90u16 {
+            let payload = enc.encode_sine_frame(i as usize, frame_samples);
+            let pkt = build_rtp_packet(i, (i as u32) * (frame_samples as u32), ssrc, &payload);
 
             if i == 5 {
                 delayed_pkt5 = Some(pkt);
@@ -355,14 +356,14 @@ fn full_e2e_ecp_rtp_rtcp_opus_idle_and_bye() {
                     roku_rtcp_sock.send_to(&p5, rtp_dest).unwrap();
                 }
             } else if i == 12 {
-                // Drop packet 12 to exercise FEC reconstruction on packet 13.
+                // Drop packet 12 to exercise 10ms FEC reconstruction on packet 13.
             } else {
                 roku_rtcp_sock.send_to(&pkt, rtp_dest).unwrap();
             }
 
             // Send a mock Roku RTCP Sender Report (PT=200) mid-stream so LSR/DLSR are populated.
             if i == 3 {
-                let sr = encode_mock_sr(ssrc, sr_ntp_sec, sr_ntp_frac, 3 * FRAME_SAMPLES as u32);
+                let sr = encode_mock_sr(ssrc, sr_ntp_sec, sr_ntp_frac, 3 * frame_samples as u32);
                 roku_rtcp_sock.send_to(&sr, rtcp_client_dest).unwrap();
             }
 
@@ -408,22 +409,22 @@ fn full_e2e_ecp_rtp_rtcp_opus_idle_and_bye() {
                             assert!(reports[0].extended_highest_seq > 0);
                             assert_eq!(reports[0].lsr, expected_lsr);
                             assert!(reports[0].dlsr > 0);
-                            valid_32_byte_rr_received = true;
+                            valid_32_byte_rr_count += 1;
                         }
                         _ => {}
                     }
                 }
             }
 
-            thread::sleep(Duration::from_millis(18));
+            thread::sleep(Duration::from_millis(9));
         }
 
         assert!(vdly_mismatched_sent, "never received initial VDLY");
         assert!(xdly_matched_sent, "client did not adopt echoed XDLY delay");
         assert!(ncli_sent, "client did not complete CVER -> NCLI handshake");
         assert!(
-            valid_32_byte_rr_received,
-            "client did not send 32-byte RC=1 RTCP Receiver Report with LSR/DLSR"
+            valid_32_byte_rr_count >= 2,
+            "expected immediate + periodic 500ms 32-byte RRs, got {valid_32_byte_rr_count}"
         );
 
         // Verify audio sink started and decoded non-silent 440 Hz audio.
@@ -437,12 +438,12 @@ fn full_e2e_ecp_rtp_rtcp_opus_idle_and_bye() {
         // 3. Pause RTP longer than rtp_idle_timeout (250ms) -> sink must tear down (DAC suspend).
         thread::sleep(Duration::from_millis(400));
 
-        // 4. Resume RTP (Burst 2: 10 frames) -> sink must spin back up automatically!
-        for i in 30..40u16 {
-            let payload = enc.encode_sine_frame(i as usize);
-            let pkt = build_rtp_packet(i, (i as u32) * (FRAME_SAMPLES as u32), ssrc, &payload);
+        // 4. Resume RTP (Burst 2: 20 frames of 10ms = 200ms) -> sink must spin back up automatically!
+        for i in 90..110u16 {
+            let payload = enc.encode_sine_frame(i as usize, frame_samples);
+            let pkt = build_rtp_packet(i, (i as u32) * (frame_samples as u32), ssrc, &payload);
             roku_rtcp_sock.send_to(&pkt, rtp_dest).unwrap();
-            thread::sleep(Duration::from_millis(18));
+            thread::sleep(Duration::from_millis(9));
         }
         assert_eq!(
             telemetry_for_roku.starts.load(Ordering::SeqCst),
@@ -606,11 +607,12 @@ fn rtp_stall_while_ecp_open_triggers_reconnect() {
 
         let rtp_dest = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rtp_port);
         let mut enc = TestOpusEncoder::new();
-        for i in 0..6u16 {
-            let payload = enc.encode_sine_frame(i as usize);
-            let pkt = build_rtp_packet(i, (i as u32) * (FRAME_SAMPLES as u32), 0xBEEF, &payload);
+        let frame_samples = DEFAULT_FRAME_SAMPLES;
+        for i in 0..10u16 {
+            let payload = enc.encode_sine_frame(i as usize, frame_samples);
+            let pkt = build_rtp_packet(i, (i as u32) * (frame_samples as u32), 0xBEEF, &payload);
             roku_rtcp_sock.send_to(&pkt, rtp_dest).unwrap();
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(9));
         }
 
         // Keep ws1 open — client should detect prolonged RTP stall and close ws1 to reconnect.

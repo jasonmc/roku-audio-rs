@@ -22,7 +22,7 @@ pub const CVER_PAYLOAD: [u8; 4] = *b"0002";
 
 const HANDSHAKE_START_DELAY: Duration = Duration::from_secs(1);
 const HANDSHAKE_RETRY_INTERVAL: Duration = Duration::from_millis(200);
-const RR_INTERVAL: Duration = Duration::from_secs(1);
+const RR_INTERVAL: Duration = Duration::from_millis(500);
 
 const MAX_DROPOUT: u16 = 3000;
 const MAX_MISORDER: u16 = 100;
@@ -459,7 +459,7 @@ impl RtpReceptionStats {
 ///    If `XDLY` echoes a different delay, adopt it and re-send `VDLY`.
 /// 3. Send `CVER` (`b"0002"`) every 200ms until `NCLI` arrives.
 /// 4. Send a 32-byte RFC 3550 RTCP Receiver Report (`RC=1, PT=201`) immediately upon `NCLI`
-///    and every `1s` thereafter so Roku keeps streaming.
+///    and every `500ms` thereafter so Roku keeps streaming.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandshakeState {
     WaitingForRtp,
@@ -855,7 +855,7 @@ mod tests {
     }
 
     #[test]
-    fn handshake_adopts_mismatched_xdly_completes_and_sends_32_byte_rr_every_1s() {
+    fn handshake_adopts_mismatched_xdly_completes_and_sends_32_byte_rr_every_500ms() {
         let t0 = Instant::now();
         let ssrc = 0x1122_3344;
         let mut hs = RtcpHandshake::new(120);
@@ -915,11 +915,11 @@ mod tests {
             other => panic!("expected ReceiverReport, got {other:?}"),
         }
 
-        // Periodic 32-byte RR every 1 second.
-        assert_eq!(hs.poll(t3 + Duration::from_millis(900)), None);
+        // Periodic 32-byte RR every 500ms.
+        assert_eq!(hs.poll(t3 + Duration::from_millis(450)), None);
         let next_rr = hs
-            .poll(t3 + Duration::from_secs(1))
-            .expect("1s periodic RR");
+            .poll(t3 + Duration::from_millis(500))
+            .expect("500ms periodic RR");
         assert_eq!(next_rr.len(), 32);
     }
 
